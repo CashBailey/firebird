@@ -1,0 +1,942 @@
+#!/usr/bin/env bash
+
+set -uo pipefail
+
+SCRIPT_NAME="${0##*/}"
+DEFAULT_TIMEOUT="5"
+ENV_SOCKET_VAR="FIREBIRD_EMU_SOCKET"
+
+JSON_OUTPUT=0
+QUIET=0
+TIMEOUT_SEC="$DEFAULT_TIMEOUT"
+SOCKET_OVERRIDE=""
+SOCKET_PATH=""
+REQUEST_ID=0
+
+RPC_RESPONSE=""
+RPC_ERROR_TEXT=""
+
+STREAM_PID=""
+STREAM_READ_FD=""
+STREAM_WRITE_FD=""
+STREAM_ERR_FILE=""
+
+declare -A KEY_IDS=()
+KEY_NAMES=(
+    ret enter none neg space az ay n0 punct on none1
+    ax aw av n3 au at as n1 pi trig pow10
+    ar aq ap n6 ao an am n4 ee squ none2
+    al ak aj n9 ai ah ag n7 div exp none3
+    af ae ad none4 ac ab aa equ mult pow none5
+    none6 var minus pright dot pleft n5 cat metrix del pad
+    flag none7 plus doc n2 menu n8 esc none8 tab none9
+    none10 none11 none12 none13 none14 none15 none16 none17 shift ctrl comma
+)
+
+usage() {
+    cat <<EOF
+Usage: $SCRIPT_NAME [global options] <subcommand> [args]
+
+Global options:
+  --socket <path>   override socket path
+  --json            emit raw JSON-RPC response objects on stdout
+  --timeout <sec>   response wait timeout in seconds (default: $DEFAULT_TIMEOUT)
+  -q, --quiet       suppress non-essential output
+  -h, --help        show this help text
+
+Subcommands:
+  hello
+      Call system.hello and print the Firebird version summary.
+
+  tap <key>
+      Press and release a keypad key with a 0.05 second delay.
+
+  press <key>
+      Press a keypad key.
+
+  release <key>
+      Release a keypad key.
+
+  touchpad <x> <y> [contact] [down]
+      Send input.touchpad with coordinates x,y in [0,1]. contact/down default
+      to true; accepted values: true/false/1/0/yes/no/on/off.
+
+  swipe <up|down|left|right>
+      Convenience: single press-release at the appropriate edge of the
+      touchpad, equivalent to a physical d-pad arrow tap.
+
+  restart
+      Call lifecycle.restart.
+
+  pause
+      Call lifecycle.setPaused {paused:true}.
+
+  unpause
+      Call lifecycle.setPaused {paused:false}.
+
+  reset
+      Call lifecycle.reset.
+
+  stop
+      Call lifecycle.stop.
+
+  suspend <path>
+      Call lifecycle.suspendTo {path}.
+
+  resume <path>
+      Call lifecycle.resumeFrom {path}.
+
+  status
+      Call system.status and pretty-print the result.
+
+  send <local> <remote_dir> [--wait]
+      Queue files.send. With --wait, subscribe to files.send.done and wait for
+      the matching correlation_id before exiting.
+
+  events watch <name...>
+      Subscribe to events and print matching notifications one per line until
+      SIGINT. On SIGINT, unsubscribe-all and exit 0; exit 5 if cleanup fails.
+
+  screenshot <path>
+      Save a screenshot via screenshot.toPath(path).
+      Use '-' to stream the PNG to stdout through a temporary file.
+
+  raw <method> [json-params]
+      Invoke an arbitrary JSON-RPC method with params (default: {}).
+
+  page-next, page-prev
+      Navigate to next/previous page within the current document
+      (ctrl held + touchpad right/left edge swipe).
+
+  type <string>
+      Emit a sequence of keypad taps corresponding to the characters in
+      <string>. Supported characters: 0-9 . - + * / space, letters a-z (lowercase).
+      Unknown characters are skipped with a warning to stderr.
+
+  test-lua <subcommand> <tns> [options]
+      Inspect and test TI-Nspire .tns Lua scripts in a mock runtime. Runs
+      entirely offline — does not require a live emu session. Subcommands:
+        inspect <tns>                  show structure + Lua summary
+        fields  <tns>                  list expected input fields
+        run     <tns> [--input k=v]    execute pages, render output
+        shell   <tns>                  interactive REPL
+      See \`fbctl test-lua -h\` for full details.
+
+Key names come from keymap.h; all none* entries are filtered out. Matching is
+case-insensitive and numeric IDs are also accepted directly.
+
+Socket resolution order:
+  1. --socket <path>
+  2. \$${ENV_SOCKET_VAR}
+  3. \$XDG_RUNTIME_DIR/firebird-emu.sock (if the socket exists)
+  4. /tmp/firebird-emu-\$(id -u).sock
+
+Exit codes:
+  0 success
+  1 transport error
+  2 RPC or operation error
+  3 argument error / unknown key
+  4 timeout
+  5 interrupted watch cleanup failure
+EOF
+}
+
+arg_error() {
+    printf '%s: %s\n' "$SCRIPT_NAME" "$1" >&2
+    exit 3
+}
+
+dependency_error() {
+    printf '%s: %s\n' "$SCRIPT_NAME" "$1" >&2
+    exit 1
+}
+
+transport_error() {
+    printf '%s: %s\n' "$SCRIPT_NAME" "$1" >&2
+    exit 1
+}
+
+timeout_error() {
+    printf '%s: %s\n' "$SCRIPT_NAME" "$1" >&2
+    exit 4
+}
+
+rpc_error_exit() {
+    if (( JSON_OUTPUT )) && [[ -n $RPC_RESPONSE ]]; then
+        printf '%s\n' "$RPC_RESPONSE"
+    fi
+    printf '%s: %s\n' "$SCRIPT_NAME" "${RPC_ERROR_TEXT:-RPC error}" >&2
+    exit 2
+}
+
+ensure_dependencies() {
+    command -v socat >/dev/null 2>&1 || dependency_error "socat is required. Install socat and try again."
+    command -v jq >/dev/null 2>&1 || dependency_error "jq is required. Install jq and try again."
+}
+
+build_key_ids() {
+    local index=0
+    local key_name=""
+
+    for key_name in "${KEY_NAMES[@]}"; do
+        if [[ ! $key_name =~ ^none ]]; then
+            KEY_IDS["${key_name,,}"]="$index"
+        fi
+        index=$((index + 1))
+    done
+}
+
+resolve_socket_path() {
+    local uid=""
+
+    if [[ -n $SOCKET_OVERRIDE ]]; then
+        printf '%s\n' "$SOCKET_OVERRIDE"
+        return
+    fi
+
+    if [[ -n ${!ENV_SOCKET_VAR:-} ]]; then
+        printf '%s\n' "${!ENV_SOCKET_VAR}"
+        return
+    fi
+
+    if [[ -n ${XDG_RUNTIME_DIR:-} && -S "${XDG_RUNTIME_DIR}/firebird-emu.sock" ]]; then
+        printf '%s\n' "${XDG_RUNTIME_DIR}/firebird-emu.sock"
+        return
+    fi
+
+    uid="$(id -u)"
+    printf '/tmp/firebird-emu-%s.sock\n' "$uid"
+}
+
+validate_timeout() {
+    [[ $TIMEOUT_SEC =~ ^[0-9]+([.][0-9]+)?$ ]] || arg_error "invalid timeout: $TIMEOUT_SEC"
+}
+
+resolve_key_id() {
+    local key_input="${1:-}"
+    local normalized=""
+
+    if [[ $key_input =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$key_input"
+        return 0
+    fi
+
+    normalized="${key_input,,}"
+    if [[ -n ${KEY_IDS[$normalized]+x} ]]; then
+        printf '%s\n' "${KEY_IDS[$normalized]}"
+        return 0
+    fi
+
+    return 1
+}
+
+normalize_json_params() {
+    local raw_params
+    if [[ -z "${1:-}" ]]; then
+        raw_params='{}'
+    else
+        raw_params="$1"
+    fi
+    jq -c -e . <<<"$raw_params" 2>/dev/null
+}
+
+normalize_bool_arg() {
+    local val="${1:-}"
+    local name="$2"
+    case "${val,,}" in
+        true|1|yes|on)  printf 'true\n' ;;
+        false|0|no|off) printf 'false\n' ;;
+        *) arg_error "$name must be true/false/1/0 (got: $val)" ;;
+    esac
+}
+
+emit_touchpad() {
+    local x="$1"
+    local y="$2"
+    local contact_json="$3"
+    local down_json="$4"
+    local params_json=""
+    params_json="$(jq -cn \
+        --argjson x "$x" \
+        --argjson y "$y" \
+        --argjson contact "$contact_json" \
+        --argjson down "$down_json" \
+        '{x:$x,y:$y,contact:$contact,down:$down}')" \
+        || arg_error "touchpad coordinates must be valid numbers in [0,1]"
+    run_or_exit "input.touchpad" "$params_json"
+}
+
+next_request_id() {
+    REQUEST_ID=$((REQUEST_ID + 1))
+    printf '%s\n' "$REQUEST_ID"
+}
+
+build_request() {
+    local id="$1"
+    local method="$2"
+    local params_json="$3"
+
+    jq -cn \
+        --arg method "$method" \
+        --argjson id "$id" \
+        --argjson params "$params_json" \
+        '{jsonrpc:"2.0",id:$id,method:$method,params:$params}'
+}
+
+stream_cleanup_files() {
+    if [[ -n $STREAM_ERR_FILE ]]; then
+        rm -f "$STREAM_ERR_FILE"
+        STREAM_ERR_FILE=""
+    fi
+}
+
+close_stream() {
+    if [[ -n $STREAM_WRITE_FD ]]; then
+        eval "exec ${STREAM_WRITE_FD}>&-"
+        STREAM_WRITE_FD=""
+    fi
+
+    if [[ -n $STREAM_READ_FD ]]; then
+        eval "exec ${STREAM_READ_FD}<&-"
+        STREAM_READ_FD=""
+    fi
+
+    if [[ -n $STREAM_PID ]]; then
+        kill "$STREAM_PID" 2>/dev/null || true
+        wait "$STREAM_PID" 2>/dev/null || true
+        STREAM_PID=""
+    fi
+
+    stream_cleanup_files
+}
+
+open_stream() {
+    [[ -z $STREAM_PID ]] || close_stream
+
+    STREAM_ERR_FILE="$(mktemp "${TMPDIR:-/tmp}/fbctl-socat.XXXXXX")" || {
+        RPC_ERROR_TEXT="failed to allocate temporary file"
+        return 1
+    }
+
+    coproc STREAM_PROC { socat - "UNIX-CONNECT:${SOCKET_PATH}" 2>"$STREAM_ERR_FILE"; }
+    STREAM_PID="$STREAM_PROC_PID"
+    STREAM_READ_FD="${STREAM_PROC[0]}"
+    STREAM_WRITE_FD="${STREAM_PROC[1]}"
+    return 0
+}
+
+stream_error_text() {
+    if [[ -n $STREAM_ERR_FILE && -f $STREAM_ERR_FILE ]]; then
+        cat "$STREAM_ERR_FILE"
+    fi
+}
+
+stream_send_request() {
+    local method="$1"
+    local params_json="$2"
+    local request_id=""
+    local request=""
+
+    request_id="$(next_request_id)" || return 1
+    request="$(build_request "$request_id" "$method" "$params_json")" || {
+        RPC_ERROR_TEXT="failed to build JSON-RPC request"
+        return 1
+    }
+
+    if ! printf '%s\n' "$request" >&${STREAM_WRITE_FD}; then
+        RPC_ERROR_TEXT="$(stream_error_text)"
+        [[ -n $RPC_ERROR_TEXT ]] || RPC_ERROR_TEXT="failed to write request to socket"
+        return 1
+    fi
+
+    printf '%s\n' "$request_id"
+}
+
+read_stream_line() {
+    local line=""
+
+    if ! IFS= read -r -t "$TIMEOUT_SEC" line <&${STREAM_READ_FD}; then
+        if [[ -n $STREAM_PID ]] && kill -0 "$STREAM_PID" 2>/dev/null; then
+            RPC_ERROR_TEXT="timed out waiting for response after ${TIMEOUT_SEC}s"
+            return 4
+        fi
+
+        RPC_ERROR_TEXT="$(stream_error_text)"
+        [[ -n $RPC_ERROR_TEXT ]] || RPC_ERROR_TEXT="empty response from server"
+        return 1
+    fi
+
+    printf '%s\n' "$line"
+}
+
+stream_request() {
+    local method="$1"
+    local params_json="$2"
+    local request_id=""
+    local line=""
+
+    RPC_RESPONSE=""
+    RPC_ERROR_TEXT=""
+
+    request_id="$(stream_send_request "$method" "$params_json")" || return 1
+
+    while true; do
+        line="$(read_stream_line)"
+        case $? in
+            0) ;;
+            1) return 1 ;;
+            4) return 4 ;;
+            *) RPC_ERROR_TEXT="unexpected stream read state"; return 1 ;;
+        esac
+
+        if ! jq -e . >/dev/null 2>&1 <<<"$line"; then
+            RPC_ERROR_TEXT="malformed JSON response"
+            return 1
+        fi
+
+        if jq -e --argjson id "$request_id" 'has("id") and .id == $id' >/dev/null <<<"$line"; then
+            RPC_RESPONSE="$line"
+            if jq -e 'has("error")' >/dev/null <<<"$line"; then
+                RPC_ERROR_TEXT="$(jq -r '.error.message // "RPC error"' <<<"$line")"
+                return 2
+            fi
+            return 0
+        fi
+    done
+}
+
+rpc_request() {
+    local method="$1"
+    local params_json="$2"
+
+    open_stream || return 1
+    stream_request "$method" "$params_json"
+    local status=$?
+    close_stream
+    return "$status"
+}
+
+emit_simple_response() {
+    if (( JSON_OUTPUT )); then
+        printf '%s\n' "$RPC_RESPONSE"
+    fi
+}
+
+run_or_exit() {
+    rpc_request "$1" "$2"
+    case $? in
+        0) return 0 ;;
+        1) transport_error "${RPC_ERROR_TEXT:-transport error}" ;;
+        2) rpc_error_exit ;;
+        4) timeout_error "${RPC_ERROR_TEXT:-request timed out}" ;;
+        *) transport_error "unexpected transport state" ;;
+    esac
+}
+
+print_status_summary() {
+    printf 'running: %s\n' "$(jq -r '.result.isRunning // false' <<<"$RPC_RESPONSE")"
+    printf 'speed: %s\n' "$(jq -r '.result.speed // 0' <<<"$RPC_RESPONSE")"
+    printf 'turbo: %s\n' "$(jq -r '.result.turboMode // false' <<<"$RPC_RESPONSE")"
+    printf 'usblink: %s\n' "$(jq -r '.result.usblinkConnected // false' <<<"$RPC_RESPONSE")"
+}
+
+watch_interrupt() {
+    local cleanup_status=0
+
+    if [[ -n $STREAM_PID ]]; then
+        stream_request "events.unsubscribe" '{"all":true}'
+        cleanup_status=$?
+    fi
+
+    close_stream
+    trap - INT
+
+    if [[ $cleanup_status -eq 0 ]]; then
+        exit 0
+    fi
+
+    exit 5
+}
+
+wait_for_send_completion() {
+    local correlation_id="$1"
+    local line=""
+    local event_ok=""
+
+    while true; do
+        line="$(read_stream_line)"
+        case $? in
+            0) ;;
+            1) transport_error "${RPC_ERROR_TEXT:-transport error}" ;;
+            4) timeout_error "${RPC_ERROR_TEXT:-request timed out}" ;;
+            *) transport_error "unexpected stream read state" ;;
+        esac
+
+        if ! jq -e . >/dev/null 2>&1 <<<"$line"; then
+            transport_error "malformed JSON response"
+        fi
+
+        if ! jq -e 'has("method") and .method == "files.send.done"' >/dev/null <<<"$line"; then
+            continue
+        fi
+
+        if [[ "$(jq -r '.params.correlation_id // empty' <<<"$line")" != "$correlation_id" ]]; then
+            continue
+        fi
+
+        event_ok="$(jq -r '.params.ok // false' <<<"$line")"
+        if (( JSON_OUTPUT )); then
+            printf '%s\n' "$line"
+        fi
+
+        if [[ $event_ok == "true" ]]; then
+            return 0
+        fi
+
+        RPC_ERROR_TEXT="files.send failed"
+        return 2
+    done
+}
+
+main() {
+    local subcommand=""
+    local key_arg=""
+    local key_id=""
+    local params_json=""
+    local method=""
+    local output_path=""
+    local rpc_path=""
+    local width=""
+    local height=""
+    local temp_path=""
+    local caps=""
+    local normalized_params=""
+    local x=""
+    local y=""
+    local contact_json=""
+    local down_json=""
+    local wait_for_done=0
+    local correlation_id=""
+    local line=""
+    local local_path=""
+    local remote_dir=""
+
+    while (($#)); do
+        case "$1" in
+            --socket)
+                (($# >= 2)) || arg_error "--socket requires a path"
+                SOCKET_OVERRIDE="$2"
+                shift 2
+                ;;
+            --timeout)
+                (($# >= 2)) || arg_error "--timeout requires a value"
+                TIMEOUT_SEC="$2"
+                shift 2
+                ;;
+            --json)
+                JSON_OUTPUT=1
+                shift
+                ;;
+            -q|--quiet)
+                QUIET=1
+                shift
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            --)
+                shift
+                break
+                ;;
+            -*)
+                arg_error "unknown option: $1"
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+
+    (($# >= 1)) || arg_error "missing subcommand"
+
+    subcommand="$1"
+    shift
+
+    validate_timeout
+    ensure_dependencies
+    build_key_ids
+    SOCKET_PATH="$(resolve_socket_path)"
+
+    case "$subcommand" in
+        hello)
+            (($# == 0)) || arg_error "hello takes no arguments"
+            run_or_exit "system.hello" '{}'
+            if (( JSON_OUTPUT )); then
+                emit_simple_response
+                exit 0
+            fi
+            caps="$(jq -r '
+                .result.capabilities // [] |
+                if type == "array" then map(tostring) | join(", ")
+                elif type == "object" then keys | join(", ")
+                else tostring
+                end
+            ' <<<"$RPC_RESPONSE")"
+            printf 'Firebird %s, protocol v%s, capabilities: %s\n' \
+                "$(jq -r '.result.firebirdVersion // "unknown"' <<<"$RPC_RESPONSE")" \
+                "$(jq -r '.result.protocolVersion // "unknown"' <<<"$RPC_RESPONSE")" \
+                "$caps"
+            ;;
+        tap|press|release)
+            (($# == 1)) || arg_error "$subcommand requires exactly one key"
+            key_arg="$1"
+            key_id="$(resolve_key_id "$key_arg")" || arg_error "unknown key: $key_arg"
+            params_json="$(jq -cn --argjson id "$key_id" '{id:$id}')"
+
+            if [[ $subcommand == tap ]]; then
+                run_or_exit "input.keypadPress" "$params_json"
+                sleep 0.05
+                run_or_exit "input.keypadRelease" "$params_json"
+            elif [[ $subcommand == press ]]; then
+                run_or_exit "input.keypadPress" "$params_json"
+            else
+                run_or_exit "input.keypadRelease" "$params_json"
+            fi
+
+            (( JSON_OUTPUT )) && emit_simple_response
+            ;;
+        touchpad)
+            (($# >= 2 && $# <= 4)) || arg_error "touchpad requires <x> <y> [contact] [down]"
+            x="$1"
+            y="$2"
+            contact_json="$(normalize_bool_arg "${3:-true}" "contact")"
+            down_json="$(normalize_bool_arg "${4:-true}" "down")"
+            emit_touchpad "$x" "$y" "$contact_json" "$down_json"
+            (( JSON_OUTPUT )) && emit_simple_response
+            ;;
+        swipe)
+            (($# == 1)) || arg_error "swipe requires a direction (up|down|left|right)"
+            case "${1,,}" in
+                up)    x="0.5"; y="0.0" ;;
+                down)  x="0.5"; y="1.0" ;;
+                left)  x="0.0"; y="0.5" ;;
+                right) x="1.0"; y="0.5" ;;
+                *) arg_error "unknown swipe direction: $1 (use up|down|left|right)" ;;
+            esac
+            emit_touchpad "$x" "$y" "true" "true"
+            sleep 0.05
+            emit_touchpad "$x" "$y" "false" "false"
+            (( JSON_OUTPUT )) && emit_simple_response
+            ;;
+        page-next|page-prev)
+            (($# == 0)) || arg_error "$subcommand takes no arguments"
+            # ctrl+right/ctrl+left is the TI-Nspire page navigation shortcut;
+            # the "arrow" is a touchpad edge tap held while ctrl is pressed.
+            local ctrl_id="${KEY_IDS[ctrl]}"
+            params_json="$(jq -cn --argjson id "$ctrl_id" '{id:$id}')"
+            run_or_exit "input.keypadPress" "$params_json"
+            if [[ $subcommand == page-next ]]; then x="1.0"; else x="0.0"; fi
+            emit_touchpad "$x" "0.5" "true" "true"
+            sleep 0.05
+            emit_touchpad "$x" "0.5" "false" "false"
+            run_or_exit "input.keypadRelease" "$params_json"
+            (( JSON_OUTPUT )) && emit_simple_response
+            ;;
+        type)
+            (($# == 1)) || arg_error "type requires a single <string> argument"
+            # Map each char to a keypad key name; unknown chars warn and skip.
+            local text="$1" ch lower_ch keyname
+            local i
+            for (( i=0; i<${#text}; i++ )); do
+                ch="${text:i:1}"
+                lower_ch="${ch,,}"
+                case "$lower_ch" in
+                    [0-9])  keyname="n$ch" ;;
+                    '.')    keyname="dot" ;;
+                    '-')    keyname="minus" ;;
+                    '+')    keyname="plus" ;;
+                    '*')    keyname="mult" ;;
+                    '/')    keyname="div" ;;
+                    '=')    keyname="equ" ;;
+                    ' ')    keyname="space" ;;
+                    ',')    keyname="comma" ;;
+                    '(')    keyname="pleft" ;;
+                    ')')    keyname="pright" ;;
+                    [a-z])  keyname="a${lower_ch}" ;;
+                    *) printf '%s: type: skipping unsupported char %q\n' "$SCRIPT_NAME" "$ch" >&2; continue ;;
+                esac
+                key_id="$(resolve_key_id "$keyname")" || { printf '%s: type: no key for %q\n' "$SCRIPT_NAME" "$ch" >&2; continue; }
+                params_json="$(jq -cn --argjson id "$key_id" '{id:$id}')"
+                run_or_exit "input.keypadPress" "$params_json"
+                sleep 0.04
+                run_or_exit "input.keypadRelease" "$params_json"
+                sleep 0.04
+            done
+            (( JSON_OUTPUT )) && emit_simple_response
+            ;;
+        restart)
+            (($# == 0)) || arg_error "restart takes no arguments"
+            run_or_exit "lifecycle.restart" '{}'
+            if (( JSON_OUTPUT )); then
+                emit_simple_response
+            elif (( ! QUIET )); then
+                printf 'started: %s\n' "$(jq -r '.result.started // false' <<<"$RPC_RESPONSE")"
+            fi
+            ;;
+        pause)
+            (($# == 0)) || arg_error "pause takes no arguments"
+            run_or_exit "lifecycle.setPaused" '{"paused":true}'
+            (( JSON_OUTPUT )) && emit_simple_response
+            ;;
+        unpause)
+            (($# == 0)) || arg_error "unpause takes no arguments"
+            run_or_exit "lifecycle.setPaused" '{"paused":false}'
+            (( JSON_OUTPUT )) && emit_simple_response
+            ;;
+        reset)
+            (($# == 0)) || arg_error "reset takes no arguments"
+            run_or_exit "lifecycle.reset" '{}'
+            (( JSON_OUTPUT )) && emit_simple_response
+            ;;
+        stop)
+            (($# == 0)) || arg_error "stop takes no arguments"
+            run_or_exit "lifecycle.stop" '{}'
+            if (( JSON_OUTPUT )); then
+                emit_simple_response
+            elif (( ! QUIET )); then
+                printf 'stopped: %s\n' "$(jq -r '.result.stopped // false' <<<"$RPC_RESPONSE")"
+            fi
+            ;;
+        suspend)
+            (($# == 1)) || arg_error "suspend requires exactly one path"
+            params_json="$(jq -cn --arg path "$1" '{path:$path}')"
+            run_or_exit "lifecycle.suspendTo" "$params_json"
+            if (( JSON_OUTPUT )); then
+                emit_simple_response
+            elif (( ! QUIET )); then
+                printf 'accepted: %s\n' "$(jq -r '.result.accepted // false' <<<"$RPC_RESPONSE")"
+            fi
+            ;;
+        resume)
+            (($# == 1)) || arg_error "resume requires exactly one path"
+            params_json="$(jq -cn --arg path "$1" '{path:$path}')"
+            run_or_exit "lifecycle.resumeFrom" "$params_json"
+            if (( JSON_OUTPUT )); then
+                emit_simple_response
+            elif (( ! QUIET )); then
+                printf 'accepted: %s\n' "$(jq -r '.result.accepted // false' <<<"$RPC_RESPONSE")"
+            fi
+            ;;
+        status)
+            (($# == 0)) || arg_error "status takes no arguments"
+            run_or_exit "system.status" '{}'
+            if (( JSON_OUTPUT )); then
+                emit_simple_response
+            else
+                print_status_summary
+            fi
+            ;;
+        send)
+            (($# >= 2)) || arg_error "send requires <local> <remote_dir>"
+            local_path="$1"
+            remote_dir="$2"
+            shift 2
+            while (($#)); do
+                case "$1" in
+                    --wait)
+                        wait_for_done=1
+                        shift
+                        ;;
+                    *)
+                        arg_error "unknown send option: $1"
+                        ;;
+                esac
+            done
+
+            params_json="$(jq -cn --arg local "$local_path" --arg remote_dir "$remote_dir" '{local:$local,remote_dir:$remote_dir}')"
+
+            if (( wait_for_done )); then
+                open_stream || transport_error "${RPC_ERROR_TEXT:-transport error}"
+                stream_request "events.subscribe" '{"events":["files.send.done"]}'
+                case $? in
+                    0) ;;
+                    1) close_stream; transport_error "${RPC_ERROR_TEXT:-transport error}" ;;
+                    2) close_stream; rpc_error_exit ;;
+                    4) close_stream; timeout_error "${RPC_ERROR_TEXT:-request timed out}" ;;
+                    *) close_stream; transport_error "unexpected transport state" ;;
+                esac
+
+                stream_request "files.send" "$params_json"
+                case $? in
+                    0) ;;
+                    1) close_stream; transport_error "${RPC_ERROR_TEXT:-transport error}" ;;
+                    2) close_stream; rpc_error_exit ;;
+                    4) close_stream; timeout_error "${RPC_ERROR_TEXT:-request timed out}" ;;
+                    *) close_stream; transport_error "unexpected transport state" ;;
+                esac
+
+                correlation_id="$(jq -r '.result.correlation_id // empty' <<<"$RPC_RESPONSE")"
+                [[ -n $correlation_id ]] || { close_stream; transport_error "missing correlation_id from files.send response"; }
+
+                if (( JSON_OUTPUT )); then
+                    printf '%s\n' "$RPC_RESPONSE"
+                elif (( ! QUIET )); then
+                    printf 'queued: %s\n' "$correlation_id"
+                fi
+
+                wait_for_send_completion "$correlation_id"
+                case $? in
+                    0)
+                        close_stream
+                        ;;
+                    2)
+                        close_stream
+                        rpc_error_exit
+                        ;;
+                esac
+            else
+                run_or_exit "files.send" "$params_json"
+                if (( JSON_OUTPUT )); then
+                    emit_simple_response
+                elif (( ! QUIET )); then
+                    printf 'queued: %s\n' "$(jq -r '.result.correlation_id // ""' <<<"$RPC_RESPONSE")"
+                fi
+            fi
+            ;;
+        events)
+            (($# >= 1)) || arg_error "events requires a subcommand"
+            if [[ $1 != "watch" ]]; then
+                arg_error "unknown events subcommand: $1"
+            fi
+            shift
+            (($# >= 1)) || arg_error "events watch requires at least one event name"
+
+            params_json="$(jq -cn --args "$@" '{events:$ARGS.positional}')"
+
+            open_stream || transport_error "${RPC_ERROR_TEXT:-transport error}"
+            stream_request "events.subscribe" "$params_json"
+            case $? in
+                0) ;;
+                1) close_stream; transport_error "${RPC_ERROR_TEXT:-transport error}" ;;
+                2) close_stream; rpc_error_exit ;;
+                4) close_stream; timeout_error "${RPC_ERROR_TEXT:-request timed out}" ;;
+                *) close_stream; transport_error "unexpected transport state" ;;
+            esac
+
+            trap watch_interrupt INT
+
+            while true; do
+                line="$(read_stream_line)"
+                case $? in
+                    0) ;;
+                    1) close_stream; trap - INT; transport_error "${RPC_ERROR_TEXT:-transport error}" ;;
+                    4) close_stream; trap - INT; timeout_error "${RPC_ERROR_TEXT:-request timed out}" ;;
+                    *) close_stream; trap - INT; transport_error "unexpected stream read state" ;;
+                esac
+
+                if ! jq -e . >/dev/null 2>&1 <<<"$line"; then
+                    close_stream
+                    trap - INT
+                    transport_error "malformed JSON response"
+                fi
+
+                if jq -e 'has("method") and (.method | type == "string") and (has("id") | not)' >/dev/null <<<"$line"; then
+                    printf '%s\n' "$(jq -c . <<<"$line")"
+                fi
+            done
+            ;;
+        screenshot)
+            (($# == 1)) || arg_error "screenshot requires exactly one path"
+            output_path="$1"
+
+            if [[ $output_path == "-" ]]; then
+                temp_path="$(mktemp "${TMPDIR:-/tmp}/fbctl-screenshot.XXXXXX")" || transport_error "failed to allocate screenshot temp file"
+                trap 'rm -f "$temp_path"' EXIT
+                rpc_path="$temp_path"
+            else
+                rpc_path="$output_path"
+            fi
+
+            params_json="$(jq -cn --arg path "$rpc_path" '{path:$path}')"
+            run_or_exit "screenshot.toPath" "$params_json"
+
+            if (( JSON_OUTPUT )); then
+                emit_simple_response
+                [[ -n ${temp_path:-} ]] && rm -f "$temp_path"
+                trap - EXIT
+                exit 0
+            fi
+
+            if [[ $output_path == "-" ]]; then
+                cat "$rpc_path"
+                rm -f "$temp_path"
+                trap - EXIT
+                exit 0
+            fi
+
+            if (( QUIET )); then
+                printf '%s\n' "$output_path"
+            else
+                width="$(jq -r '.result.width // "?"' <<<"$RPC_RESPONSE")"
+                height="$(jq -r '.result.height // "?"' <<<"$RPC_RESPONSE")"
+                printf 'Saved %sx%s PNG to %s\n' "$width" "$height" "$output_path"
+            fi
+            ;;
+        raw)
+            (($# >= 1)) || arg_error "raw requires a method name"
+            method="$1"
+            shift
+            if (($# == 0)); then
+                normalized_params='{}'
+            else
+                normalized_params="$(normalize_json_params "$*")" || arg_error "invalid JSON params"
+            fi
+            rpc_request "$method" "$normalized_params"
+            case $? in
+                0)
+                    if (( JSON_OUTPUT )); then
+                        emit_simple_response
+                    else
+                        jq '.result' <<<"$RPC_RESPONSE"
+                    fi
+                    ;;
+                1)
+                    transport_error "${RPC_ERROR_TEXT:-transport error}"
+                    ;;
+                2)
+                    if (( JSON_OUTPUT )); then
+                        emit_simple_response
+                    else
+                        jq '.error' <<<"$RPC_RESPONSE" >&2
+                    fi
+                    exit 2
+                    ;;
+                4)
+                    timeout_error "${RPC_ERROR_TEXT:-request timed out}"
+                    ;;
+                *)
+                    transport_error "unexpected transport state"
+                    ;;
+            esac
+            ;;
+        test-lua)
+            # Inspect and run TI-Nspire .tns Lua scripts in a mock runtime,
+            # without needing files.send uploads to reach the calc. This is
+            # the LLM/human .tns testing entrypoint — separate from the live
+            # emu session driven by other subcommands.
+            helper="$(dirname "${BASH_SOURCE[0]}")/fb-lua-test"
+            if [[ ! -x "$helper" ]]; then
+                printf 'fbctl: fb-lua-test helper not found at %s\n' "$helper" >&2
+                exit 1
+            fi
+            exec "$helper" "$@"
+            ;;
+        *)
+            arg_error "unknown subcommand: $subcommand"
+            ;;
+    esac
+}
+
+main "$@"
+exit 0

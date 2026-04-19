@@ -1,0 +1,473 @@
+#!/usr/bin/env python3
+"""fb-lua-test — interactive .tns testing tool for firebird, for LLM/human use.
+
+Opens a .tns file, extracts its Lua source (page 1.1 and page 1.2), runs the
+Lua in a mock TI-Nspire runtime (stubbed D2Editor / var / platform / on), and
+lets you drive the document the way a calc user would: provide inputs, press
+Enter, navigate pages, and inspect what the on-calc D2Editor would display.
+
+Built as part of firebird's tools/ suite to be invoked either directly or via
+`fbctl test-lua <subcommand>`.
+
+Commands:
+    inspect <tns>                   Show document structure + Lua source summary
+    fields  <tns>                   Show expected input fields + validate() rules
+    run     <tns> [--input k=v ..]  Execute pages, render output
+    shell   <tns>                   Interactive REPL for iterative testing
+
+Why this exists:
+    Firebird's files.send path is wedged against the current flash state (see
+    the calc's File service doesn't respond with 0x04 to File_Put headers).
+    Until flash is restored, uploading .tns files to the running calc is
+    blocked. This tool verifies .tns form (structure) and function (rendered
+    output under inputs) WITHOUT needing uploads to work.
+
+Rationale for being in firebird's tools/:
+    This is the .tns-testing counterpart to `fbctl` (which drives live emu
+    sessions). When the emu works, use fbctl. When you need to verify a .tns
+    produces correct output for specific inputs, use this. Both belong in
+    firebird's toolkit because both operate on .tns files in the firebird
+    ecosystem.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zlib
+import struct
+from pathlib import Path
+
+# Reuse build_2page_tns.py's extract logic (DES3 keystream + zlib inflate)
+# We only need to READ a .tns here, so we inline the extractor.
+try:
+    from Crypto.Cipher import DES
+except ImportError:
+    sys.stderr.write("Missing dependency: pip install pycryptodome\n")
+    sys.exit(2)
+
+DES_K1 = bytes([0x16, 0xA7, 0xA7, 0x32, 0x68, 0xA7, 0xBA, 0x73])
+DES_K2 = bytes([0xD9, 0xA8, 0x86, 0xA4, 0x34, 0x45, 0x94, 0x10])
+DES_K3 = bytes([0x3D, 0x80, 0x8C, 0xB5, 0xDF, 0xB3, 0x80, 0x6B])
+IVEC_BASE = 0x6FE21307
+TIEN_HEADER_LEN = 40
+
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+RED = "\033[31m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+RESET = "\033[0m"
+
+
+def des3_keystream_xor(ciphertext: bytes) -> bytes:
+    out = bytearray()
+    for block_index, block_start in enumerate(range(0, len(ciphertext), 8)):
+        ivec_incr = block_index % 1024
+        cur = IVEC_BASE + ivec_incr
+        ivec = bytes(
+            [0, 0, 0, 0, cur & 0xFF, (cur >> 8) & 0xFF, (cur >> 16) & 0xFF, (cur >> 24) & 0xFF]
+        )
+        c1 = DES.new(DES_K1, DES.MODE_ECB).encrypt(ivec)
+        c2 = DES.new(DES_K2, DES.MODE_ECB).decrypt(c1)
+        c3 = DES.new(DES_K3, DES.MODE_ECB).encrypt(c2)
+        block = ciphertext[block_start:block_start + 8]
+        out.extend(a ^ b for a, b in zip(block, c3))
+    return bytes(out)
+
+
+def extract_problem1_xml(tns_bytes: bytes) -> bytes:
+    pidx = tns_bytes.find(b"Problem1.xml")
+    pkidx = tns_bytes.rfind(b"PK\x03\x04", 0, pidx)
+    csize = struct.unpack("<I", tns_bytes[pkidx + 18: pkidx + 22])[0]
+    data_start = pkidx + 30 + 12
+    blob = tns_bytes[data_start: data_start + csize]
+    encrypted = blob[TIEN_HEADER_LEN:]
+    decrypted = des3_keystream_xor(encrypted)
+    return zlib.decompress(decrypted, wbits=-15)
+
+
+def extract_lua_scripts(tns_path: Path) -> list[str]:
+    """Return a list of Lua sources, one per <card>. [0]=page1.1, [1]=page1.2 if present."""
+    xml = extract_problem1_xml(tns_path.read_bytes())
+    cdata_re = re.compile(rb"<!\[CDATA\[(.+?)\]\]>", re.DOTALL)
+    return [m.group(1).decode("utf-8", errors="replace") for m in cdata_re.finditer(xml)]
+
+
+def parse_fields_table(lua_source: str) -> list[dict[str, str]]:
+    """Extract `fields = {{label=..., key=...}, ...}` entries from page-1.1 source."""
+    block_match = re.search(r"local\s+fields\s*=\s*\{(.+?)^\}", lua_source, re.DOTALL | re.MULTILINE)
+    if not block_match:
+        return []
+    entries = []
+    for entry_match in re.finditer(
+        r"\{\s*label\s*=\s*\"([^\"]+)\"\s*,\s*key\s*=\s*\"([^\"]+)\"\s*\}",
+        block_match.group(1),
+    ):
+        entries.append({"label": entry_match.group(1), "key": entry_match.group(2)})
+    return entries
+
+
+def parse_steps_table(lua_source: str) -> list[tuple[str, str]]:
+    """Extract `steps = {{"label:", "expr"}, ...}` from page-1.2 source."""
+    block_match = re.search(r"local\s+steps\s*=\s*\{(.+?)^\}", lua_source, re.DOTALL | re.MULTILINE)
+    if not block_match:
+        return []
+    entries = []
+    for entry_match in re.finditer(
+        r"\{\s*(\"[^\"]*\"|\'[^\']*\')\s*,\s*(\"[^\"]*\"|\'[^\']*\')\s*\}",
+        block_match.group(1),
+    ):
+        label = entry_match.group(1)[1:-1]
+        expr = entry_match.group(2)[1:-1]
+        entries.append((label, expr))
+    return entries
+
+
+def parse_recall_keys(lua_source: str) -> list[str]:
+    m = re.search(r"local\s+recallKeys\s*=\s*\{([^}]+)\}", lua_source)
+    if not m:
+        return []
+    return re.findall(r"\"([^\"]+)\"", m.group(1))
+
+
+def parse_validate_body(lua_source: str) -> str | None:
+    m = re.search(r"local\s+function\s+validate\s*\([^)]*\)(.*?)^end", lua_source, re.DOTALL | re.MULTILINE)
+    return m.group(1).strip() if m else None
+
+
+LUA_HARNESS = r"""
+-- Mock TI-Nspire runtime for fb-lua-test.
+-- Stubs enough API surface to drive a p0NN_*.tns page-1.1 + page-1.2 pair.
+
+local captured_expression = nil
+local captured_cursor = nil
+local error_msg = nil
+local all_expressions = {}
+
+D2Editor = {
+    newRichText = function()
+        local obj = {}
+        obj.setReadOnly   = function() end
+        obj.setBorder     = function() end
+        obj.setFontSize   = function() end
+        obj.move          = function() end
+        obj.resize        = function() end
+        obj.setWordWrapWidth = function() end
+        obj.setFocus      = function() end
+        obj.setBorder     = function() end
+        obj.registerFilter = function(self, tbl) end
+        obj.getText       = function(self) return obj._text or "" end
+        obj.setText       = function(self, t) obj._text = t end
+        obj.setExpression = function(self, text, cursor)
+            captured_expression = text
+            captured_cursor = cursor
+            table.insert(all_expressions, text)
+        end
+        return obj
+    end,
+}
+
+local _vars = {}
+local _monitored = {}
+var = {
+    store   = function(k, v)
+        _vars[k] = v
+        -- Fire on.varChange if subscribed and a handler exists
+        if _monitored[k] and on and on.varChange then
+            on.varChange({k})
+        end
+    end,
+    recall  = function(k) return _vars[k] end,
+    monitor = function(k) _monitored[k] = true end,
+}
+
+-- Pre-set inputs from environment
+local inputs_env = os.getenv("TNS_INPUTS") or ""
+for kv in inputs_env:gmatch("%S+") do
+    local k, v = kv:match("^([^=]+)=(.*)$")
+    if k and v then
+        -- try number conversion
+        local n = tonumber(v)
+        _vars[k] = (n ~= nil) and n or v
+    end
+end
+
+platform = {
+    apiLevel = "2.0",
+    window   = { invalidate = function() end },
+}
+
+on = {}
+
+-- Argv: [page1_script, page2_script, action] where action in {inspect, run-p1-only, run-full}
+local page1_path = arg[1]
+local page2_path = arg[2]
+local action = arg[3] or "run-full"
+
+-- Run page 1.1 script in a sandboxed chunk so its `local fields` etc. don't
+-- leak into page 1.2's chunk. We share the `var`, `on`, `D2Editor` globals.
+local p1_env = setmetatable({
+    D2Editor = D2Editor, var = var, platform = platform, on = on,
+    tostring = tostring, tonumber = tonumber, type = type,
+    ipairs = ipairs, pairs = pairs, table = table, string = string,
+    math = math, os = os, print = print, io = io,
+    error = error, pcall = pcall,
+}, {__index = _G})
+
+if page1_path and page1_path ~= "" then
+    local chunk_p1, err_p1 = loadfile(page1_path)
+    if not chunk_p1 then io.stderr:write("load p1 error: " .. err_p1 .. "\n"); os.exit(2) end
+    setfenv(chunk_p1, p1_env)
+    local ok, run_err = pcall(chunk_p1)
+    if not ok then io.stderr:write("run p1 error: " .. run_err .. "\n"); os.exit(3) end
+
+    -- Call on.construction first — that's where editors[] gets populated.
+    if p1_env.on and p1_env.on.construction then
+        pcall(p1_env.on.construction)
+    end
+
+    -- If inputs were provided, type them into the field editors and trigger enterKey.
+    if next(_vars) ~= nil and p1_env.fields and p1_env.editors then
+        for i, f in ipairs(p1_env.fields) do
+            local v = _vars[f.key]
+            if v ~= nil then
+                p1_env.editors[i]:setText(tostring(v))
+            end
+        end
+    end
+
+    if p1_env.on and p1_env.on.enterKey then
+        local ok2, err2 = pcall(p1_env.on.enterKey)
+        if not ok2 then io.stderr:write("p1 enterKey error: " .. tostring(err2) .. "\n") end
+        -- Capture error message if validate() rejected the inputs
+        if p1_env.errorMsg then error_msg = p1_env.errorMsg end
+    end
+end
+
+-- Reset `on` for page 1.2 (separate script on the calc, separate environment).
+-- But keep `var` state (that's shared across pages via the document's var store).
+on = {}
+
+if action == "run-full" and page2_path and page2_path ~= "" then
+    local p2_env = setmetatable({
+        D2Editor = D2Editor, var = var, platform = platform, on = on,
+        tostring = tostring, tonumber = tonumber, type = type,
+        ipairs = ipairs, pairs = pairs, table = table, string = string,
+        math = math, os = os, print = print, io = io,
+        error = error, pcall = pcall,
+    }, {__index = _G})
+
+    local chunk_p2, err_p2 = loadfile(page2_path)
+    if not chunk_p2 then io.stderr:write("load p2 error: " .. err_p2 .. "\n"); os.exit(4) end
+    setfenv(chunk_p2, p2_env)
+    local ok, run_err = pcall(chunk_p2)
+    if not ok then io.stderr:write("run p2 error: " .. run_err .. "\n"); os.exit(5) end
+
+    -- Drive page 1.2 lifecycle like the calc would on first activation
+    if p2_env.on and p2_env.on.construction then p2_env.on.construction() end
+    if p2_env.on and p2_env.on.resize then p2_env.on.resize(320, 240) end
+    -- If there's a global refresh() defined, call it
+    if type(p2_env.refresh) == "function" then p2_env.refresh() end
+    -- Simulate getting focus on page navigation
+    if p2_env.on and p2_env.on.getFocus then p2_env.on.getFocus() end
+end
+
+-- Output the captured rendering + any error
+if error_msg then
+    io.write("ERROR_MSG: " .. error_msg .. "\n")
+end
+if captured_expression ~= nil then
+    io.write(captured_expression)
+else
+    io.write("(no output — setExpression never called)\n")
+end
+"""
+
+
+class TnsDoc:
+    """A parsed .tns file — its structure and Lua sources."""
+    def __init__(self, tns_path: Path):
+        self.path = tns_path
+        self.scripts = extract_lua_scripts(tns_path)
+        self.page1_lua = self.scripts[0] if len(self.scripts) >= 1 else ""
+        self.page2_lua = self.scripts[1] if len(self.scripts) >= 2 else ""
+        self.fields = parse_fields_table(self.page1_lua)
+        self.steps = parse_steps_table(self.page2_lua)
+        self.recall_keys = parse_recall_keys(self.page2_lua)
+        self.validate_body = parse_validate_body(self.page1_lua)
+
+    @property
+    def is_two_page(self) -> bool:
+        return bool(self.page2_lua)
+
+    @property
+    def is_input_driven(self) -> bool:
+        return bool(self.fields)
+
+    def run(self, inputs: dict[str, str]) -> tuple[str, str]:
+        """Execute both pages with given inputs. Returns (stdout, stderr)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            p1_file = tmp_p / "page1.lua"; p1_file.write_text(self.page1_lua)
+            p2_file = tmp_p / "page2.lua"; p2_file.write_text(self.page2_lua)
+            harness_file = tmp_p / "harness.lua"; harness_file.write_text(LUA_HARNESS)
+            env = dict(os.environ, TNS_INPUTS=" ".join(f"{k}={v}" for k, v in inputs.items()))
+            r = subprocess.run(
+                ["lua5.1", str(harness_file), str(p1_file), str(p2_file), "run-full"],
+                capture_output=True, text=True, env=env, timeout=10,
+            )
+            return r.stdout, r.stderr
+
+
+# ------------------ command handlers ------------------
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    doc = TnsDoc(Path(args.tns))
+    p = doc.path
+    print(f"{BOLD}== .tns inspection: {p.name} =={RESET}")
+    print(f"  path:         {p}")
+    print(f"  size:         {p.stat().st_size} bytes")
+    print(f"  cards:        {len(doc.scripts)} ({'two-page' if doc.is_two_page else 'single-page'})")
+    print(f"  page 1.1 Lua: {len(doc.page1_lua)} bytes")
+    if doc.is_two_page:
+        print(f"  page 1.2 Lua: {len(doc.page2_lua)} bytes")
+    print()
+    print(f"{BOLD}Input schema (page 1.1 fields):{RESET}")
+    if doc.fields:
+        for f in doc.fields:
+            print(f"  {GREEN}{f['key']:<10}{RESET} ({f['label']})")
+    else:
+        print(f"  {DIM}(none — press-enter-only document){RESET}")
+    print()
+    if doc.validate_body:
+        print(f"{BOLD}validate() body:{RESET}")
+        for line in doc.validate_body.splitlines():
+            print(f"  {DIM}│{RESET} {line}")
+        print()
+    print(f"{BOLD}Output template (page 1.2 steps):{RESET}")
+    if doc.steps:
+        for i, (label, expr) in enumerate(doc.steps, 1):
+            print(f"  {YELLOW}{i:>2}.{RESET} {label:<32} -> {expr}")
+    else:
+        print(f"  {DIM}(no steps table){RESET}")
+    print()
+    print(f"{BOLD}recallKeys:{RESET} {', '.join(doc.recall_keys) if doc.recall_keys else DIM + '(none)' + RESET}")
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    doc = TnsDoc(Path(args.tns))
+    inputs = {}
+    for kv in (args.input or []):
+        if "=" in kv:
+            k, v = kv.split("=", 1)
+            inputs[k.strip()] = v.strip()
+    if inputs:
+        print(f"{DIM}Inputs: {inputs}{RESET}")
+    stdout, stderr = doc.run(inputs)
+    if stderr:
+        print(f"{YELLOW}stderr:{RESET}")
+        print(stderr.rstrip())
+        print()
+    print(f"{BOLD}Rendered output (what page 1.2 D2Editor displays):{RESET}")
+    print(stdout.rstrip())
+    return 0
+
+
+def cmd_fields(args: argparse.Namespace) -> int:
+    doc = TnsDoc(Path(args.tns))
+    if not doc.fields:
+        print("(no input fields — this is a press-enter-only document)")
+        return 0
+    for f in doc.fields:
+        print(f"{f['key']}\t{f['label']}")
+    return 0
+
+
+def cmd_shell(args: argparse.Namespace) -> int:
+    doc = TnsDoc(Path(args.tns))
+    inputs: dict[str, str] = {}
+    print(f"{BOLD}fb-lua-test shell — {doc.path.name}{RESET}")
+    print(f"  {doc.steps and len(doc.steps) or 0} steps, "
+          f"{len(doc.fields)} input fields. "
+          f"Type 'help' for commands.")
+    while True:
+        try:
+            line = input(f"{GREEN}>>{RESET} ").strip()
+        except EOFError:
+            print(); break
+        if not line:
+            continue
+        if line in ("quit", "exit", "q"):
+            break
+        if line == "help":
+            print("Commands: set <k> <v>, inputs, run, fields, steps, source p1|p2, reset, quit")
+            continue
+        if line == "inputs":
+            print(inputs or "(none)")
+            continue
+        if line == "fields":
+            cmd_fields(argparse.Namespace(tns=args.tns)); continue
+        if line == "steps":
+            for i, (lbl, expr) in enumerate(doc.steps, 1):
+                print(f"  {i}. {lbl} -> {expr}")
+            continue
+        if line.startswith("source"):
+            parts = line.split()
+            which = parts[1] if len(parts) > 1 else "p2"
+            print(doc.page1_lua if which == "p1" else doc.page2_lua)
+            continue
+        if line == "reset":
+            inputs = {}
+            print("inputs cleared")
+            continue
+        if line.startswith("set "):
+            parts = line.split(None, 2)
+            if len(parts) < 3:
+                print("usage: set <key> <value>"); continue
+            inputs[parts[1]] = parts[2]
+            print(f"  {parts[1]} = {parts[2]}")
+            continue
+        if line == "run":
+            stdout, stderr = doc.run(inputs)
+            if stderr: print(f"{YELLOW}{stderr.rstrip()}{RESET}")
+            print(stdout.rstrip())
+            continue
+        print(f"unknown: {line}. type 'help'.")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    ap_inspect = sub.add_parser("inspect", help="show .tns structure + Lua summary")
+    ap_inspect.add_argument("tns")
+
+    ap_fields = sub.add_parser("fields", help="list expected input fields")
+    ap_fields.add_argument("tns")
+
+    ap_run = sub.add_parser("run", help="execute pages, render output")
+    ap_run.add_argument("tns")
+    ap_run.add_argument("--input", action="append",
+                        help='key=value pair (repeat for multiple; e.g. --input a=1 --input b=-3)')
+
+    ap_shell = sub.add_parser("shell", help="interactive REPL")
+    ap_shell.add_argument("tns")
+
+    args = ap.parse_args()
+    handlers = {
+        "inspect": cmd_inspect, "fields": cmd_fields,
+        "run": cmd_run, "shell": cmd_shell,
+    }
+    return handlers[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
