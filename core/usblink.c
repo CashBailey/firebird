@@ -184,6 +184,20 @@ void put_file_next(struct packet *in) {
         case RECVING_04:
             if (!in || in->data_size != 1 || in->data[0] != 0x04) {
                 emuprintf("File send error: Didn't get 04\n");
+#ifdef DEBUG_USBLINK
+                fprintf(stderr, "[put_file] RECVING_04 failed: ");
+                if (in) {
+                    fprintf(stderr, "data_size=%u first:", (unsigned)in->data_size);
+                    for (size_t i = 0; i < in->data_size && i < 16; i++)
+                        fprintf(stderr, " %02x", in->data[i]);
+                    fprintf(stderr, " src=0x%04x dst=0x%04x ack=%u seqno=%u\n",
+                             BSWAP16(in->src.service), BSWAP16(in->dst.service),
+                             (unsigned)in->ack, (unsigned)in->seqno);
+                } else {
+                    fprintf(stderr, "NULL packet\n");
+                }
+                fflush(stderr);
+#endif
                 goto fail;
             }
 
@@ -467,6 +481,23 @@ void dirlist_next(struct packet *in)
 
 void usblink_received_packet(const uint8_t *data, uint32_t size) {
     dump_packet("recv", data, size);
+
+#ifdef DEBUG_USBLINK
+    /* DIAGNOSTIC: log every received packet (stderr; survives offscreen Qt mode) */
+    {
+        struct packet *dbg = (struct packet *)data;
+        fprintf(stderr, "[usbrecv] size=%u src=0x%04x dst=0x%04x ack=%u seqno=%u ds=%u first=",
+                  (unsigned)size,
+                  (unsigned)BSWAP16(dbg->src.service),
+                  (unsigned)BSWAP16(dbg->dst.service),
+                  (unsigned)dbg->ack, (unsigned)dbg->seqno,
+                  (unsigned)dbg->data_size);
+        for (unsigned i = 0; i < dbg->data_size && i < 16; i++)
+            fprintf(stderr, " %02x", dbg->data[i]);
+        fprintf(stderr, "\n");
+        fflush(stderr);
+    }
+#endif
 
     struct packet *in = (struct packet *)data;
     struct packet *out = &usblink_send_buffer;
@@ -767,18 +798,41 @@ void usblink_reset() {
 }
 
 void usblink_connect() {
+#ifdef DEBUG_USBLINK
+    fprintf(stderr, "[usblink_connect] called, usblink_connected=%d\n", usblink_connected);
+    fflush(stderr);
+#endif
     if(usblink_connected)
         return;
 
     prev_seqno = 0;
     usblink_state = 1;
+#ifdef DEBUG_USBLINK
+    fprintf(stderr, "[usblink_connect] set usblink_state=1\n");
+    fflush(stderr);
+#endif
 }
 
 // no easy way to tell when it's ok to turn bus reset off,
 // (putting the device into the default state) so do it on a timer :/
+#ifdef DEBUG_USBLINK
+static int usblink_timer_tick_log;
+#endif
 void usblink_timer() {
+#ifdef DEBUG_USBLINK
+    if (usblink_state != 0) {
+        if ((usblink_timer_tick_log++ % 100) == 0) {
+            fprintf(stderr, "[usblink_timer] state=%d connected=%d\n", usblink_state, usblink_connected);
+            fflush(stderr);
+        }
+    }
+#endif
     switch (usblink_state) {
         case 1:
+#ifdef DEBUG_USBLINK
+            fprintf(stderr, "[usblink_timer] state=1 -> bus_reset_on\n");
+            fflush(stderr);
+#endif
             if(emulate_cx2)
                 usb_cx2_bus_reset_on();
             else
