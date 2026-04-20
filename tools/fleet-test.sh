@@ -1,21 +1,50 @@
 #!/usr/bin/env bash
-# fleet-test.sh v3 — robust per-file nav: always scroll to top before counting down.
+# fleet-test.sh — test Lua .tns files on real firebird-emu, one at a time.
+#
+# For each file:
+#   1. Kill any running emu
+#   2. Start fresh emu from snapshot
+#   3. Upload the .tns file
+#   4. Open it via touchpad click
+#   5. Screenshot page 1.1 (and page 1.2 if two-page)
+#
+# Simple, bulletproof, slow (~45 seconds per file). No state drift.
+#
+# Usage:
+#   ./fleet-test.sh                # runs a 10-file sample
+#   ./fleet-test.sh --all          # all 74 files (~55 minutes)
+#   ./fleet-test.sh file1 file2    # specific files
 
 set -u
+
+# --------------------------------------------------------------------
+# Config
+# --------------------------------------------------------------------
+FBCTL="/home/raptor-lab-laptop2/ti_nspire/firebird/tools/fbctl"
+SOCK="/tmp/fb.sock"
+TNS_DIR="/home/raptor-lab-laptop2/ti_nspire/ti_nspire/out"
+EMU_BIN="/home/raptor-lab-laptop2/ti_nspire/firebird/firebird-emu"
+IMG="/home/raptor-lab-laptop2/.local/share/firebird/images"
+LAUNCH_SCRIPT="/home/raptor-lab-laptop2/.claude/skills/test-lua-tns/scripts/launch-emu.sh"
+
+OUT_DIR="/tmp/fleet-test-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$OUT_DIR"
+LOG="$OUT_DIR/log.txt"
+
+# Short alias for fbctl
+fb() { "$FBCTL" --socket "$SOCK" "$@"; }
+
+# Log and print
+say() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" | tee -a "$LOG"; }
+
+# --------------------------------------------------------------------
+# Pick files based on mode
+# --------------------------------------------------------------------
 MODE="${1:-sample}"
 
-FB_BIN="/home/raptor-lab-laptop2/ti_nspire/firebird/tools/fbctl"
-SOCK="/tmp/fb.sock"
-FB() { "$FB_BIN" --socket "$SOCK" "$@"; }
-
-TNS_DIR="/home/raptor-lab-laptop2/ti_nspire/ti_nspire/out"
-OUT="/tmp/fleet-test-$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$OUT"
-LOG="$OUT/test.log"
-log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" | tee -a "$LOG"; }
-
 if [[ "$MODE" == "--all" ]]; then
-    mapfile -t FILES < <(ls "$TNS_DIR"/p0*.tns | grep -E 'p0(2[3-9]|[3-8][0-9]|9[0-5])_' | sort)
+    mapfile -t FILES < <(ls "$TNS_DIR"/p0*.tns \
+        | grep -E 'p0(2[3-9]|[3-8][0-9]|9[0-5])_' | sort)
 elif [[ "$MODE" == "sample" || "$MODE" == "--sample" ]]; then
     FILES=(
         "$TNS_DIR/p023_classify_sep_x_over_y.tns"
@@ -33,146 +62,97 @@ else
     FILES=("$@")
 fi
 
-log "Fleet test v3 starting. Output: $OUT. Files: ${#FILES[@]}"
+say "Testing ${#FILES[@]} files. Output: $OUT_DIR"
 
-if ! pgrep -x firebird-emu >/dev/null 2>&1; then
-    log "Launching emu..."
-    bash /home/raptor-lab-laptop2/.claude/skills/test-lua-tns/scripts/launch-emu.sh >/dev/null
-    sleep 25
-fi
+# --------------------------------------------------------------------
+# Helper: restart the emu cleanly
+# --------------------------------------------------------------------
+restart_emu() {
+    pkill -KILL -x firebird-emu 2>/dev/null
+    sleep 2
+    bash "$LAUNCH_SCRIPT" > /dev/null
+    sleep 20   # full boot from snapshot
 
-# Forcefully close any open doc and dismiss modals
-reset_to_home() {
-    # Repeatedly press esc to back out of menus/modals
-    for i in 1 2 3; do FB tap esc >/dev/null; sleep 0.15; done
-    # Press on to guarantee home screen
-    FB tap on >/dev/null; sleep 1.5
-    # If a modal appeared (e.g., Document Received OK button), dismiss via click
-    FB touchpad 0.5 0.5 true true >/dev/null; sleep 0.1
-    FB touchpad 0.5 0.5 true false >/dev/null
-    sleep 0.5
-    FB tap on >/dev/null; sleep 1.5
+    # Wake the CPU (touchpad tap)
+    fb touchpad 0.5 0.5 true true  > /dev/null
+    fb touchpad 0.5 0.5 false false > /dev/null
+    sleep 2
 }
 
-# Wake CPU
-FB touchpad 0.5 0.5 true true >/dev/null
-FB touchpad 0.5 0.5 false false >/dev/null
-sleep 2
+# --------------------------------------------------------------------
+# Helper: test one file
+# --------------------------------------------------------------------
+test_file() {
+    local tns="$1"
+    local name=$(basename "$tns" .tns)
 
-reset_to_home
-FB screenshot "$OUT/_pretest_home.png" >/dev/null
+    say "=== $name ==="
 
-# PHASE 1: batch upload
-log "PHASE 1: uploading ${#FILES[@]} files..."
-for tns in "${FILES[@]}"; do
-    [[ -f "$tns" ]] || continue
-    name=$(basename "$tns" .tns)
-    log "  uploading $name"
-    FB send "$tns" / >/dev/null 2>&1
-    sleep 6
-done
-log "  batch done. Settling..."
-sleep 5
+    # 1. Fresh emu
+    restart_emu
 
-# Click OK on any "Document Received" modal from the last upload
-FB tap on >/dev/null; sleep 1.5
-FB touchpad 0.5 0.5 true true >/dev/null; sleep 0.1
-FB touchpad 0.5 0.5 true false >/dev/null
-sleep 1.5
-FB tap esc >/dev/null; sleep 0.5
-FB tap on >/dev/null; sleep 1.5
+    # 2. Upload (no --wait; we poll status for usblink)
+    say "  uploading..."
+    fb send "$tns" / > /dev/null 2>&1
 
-FB tap n2 >/dev/null; sleep 2
-FB screenshot "$OUT/_after_batch_upload.png" >/dev/null
-log "  post-upload browser state saved"
-
-# PHASE 2: per-file open + screenshot
-log "PHASE 2: opening each file..."
-PASS=0
-FAIL=0
-INDEX=0
-
-for tns in "${FILES[@]}"; do
-    [[ -f "$tns" ]] || continue
-    name=$(basename "$tns" .tns)
-    log "=== [$((INDEX+1))/${#FILES[@]}] $name ==="
-
-    # Close any open doc aggressively
-    reset_to_home
-    FB tap n2 >/dev/null; sleep 2
-
-    # Scroll to TOP: swipe up many times to ensure cursor is on Unsaved Document
-    for ((i=0; i<30; i++)); do
-        FB swipe up >/dev/null
-        sleep 0.08
+    # Wait up to 30 seconds for USB link to come up
+    for i in {1..30}; do
+        sleep 1
+        fb status 2>/dev/null | grep -q 'usblink: true' && break
     done
-    sleep 0.5
 
-    # Now cursor is at top (typically "My Documents" row, or "Unsaved Document" if present).
-    # Files layout after extensive swipe-up:
-    #   row 0: My Documents (folder header)
-    #   row 1: Lua (empty subfolder)
-    #   row 2..N: files alphabetical
-    # So Nth file (INDEX=0 for first) is at (2 + INDEX) swipes down.
-    swipes=$((2 + INDEX))
-    for ((i=0; i<swipes; i++)); do
-        FB swipe down >/dev/null
-        sleep 0.12
-    done
-    sleep 0.8
-
-    FB screenshot "$OUT/${name}_browser.png" >/dev/null
-    sleep 0.3
-
-    # Click-open
-    FB touchpad 0.5 0.5 true true >/dev/null; sleep 0.2
-    FB touchpad 0.5 0.5 true false >/dev/null
+    # Extra wait for the file to actually land in YAFFS2
     sleep 5
 
-    # Check for save modal (size ~12-14K)
-    FB screenshot "$OUT/${name}_afterclick.png" >/dev/null
-    sz=$(stat -c %s "$OUT/${name}_afterclick.png" 2>/dev/null || echo 0)
-    if [[ $sz -gt 10000 && $sz -lt 20000 ]]; then
-        log "  dismiss modal (sz=$sz)"
-        FB tap tab >/dev/null; sleep 0.3
-        FB touchpad 0.5 0.5 true true >/dev/null; sleep 0.2
-        FB touchpad 0.5 0.5 true false >/dev/null
-        sleep 3
-    fi
+    # 3. Dismiss the "Document Received" modal (click OK button in center)
+    fb touchpad 0.5 0.5 true true  > /dev/null; sleep 0.2
+    fb touchpad 0.5 0.5 true false > /dev/null
+    sleep 1.5
 
-    FB screenshot "$OUT/${name}_p1.png" >/dev/null
+    # 4. Navigate: home -> My Documents
+    fb tap on  > /dev/null; sleep 1.5
+    fb tap n2  > /dev/null; sleep 2
+
+    # 4. Select the uploaded file. It's the ONLY file in the list, at position 2:
+    #    row 0: My Documents folder (cursor starts here)
+    #    row 1: Lua subfolder
+    #    row 2: our file
+    fb swipe down > /dev/null; sleep 0.3
+    fb swipe down > /dev/null; sleep 0.3
+
+    fb screenshot "$OUT_DIR/${name}_browser.png" > /dev/null
+
+    # 5. Open via touchpad click (not Enter — Enter doesn't open files)
+    fb touchpad 0.5 0.5 true true  > /dev/null; sleep 0.2
+    fb touchpad 0.5 0.5 true false > /dev/null
+    sleep 5
+
+    # 6. Capture page 1.1
+    fb screenshot "$OUT_DIR/${name}_p1.png" > /dev/null
     sleep 0.3
-    FB page-next >/dev/null 2>&1
+
+    # 7. Navigate to page 1.2 (for two-page docs) and capture
+    fb page-next > /dev/null 2>&1
     sleep 2
-    FB screenshot "$OUT/${name}_p2.png" >/dev/null
-    sleep 0.3
+    fb screenshot "$OUT_DIR/${name}_p2.png" > /dev/null
 
-    p1_sz=$(stat -c %s "$OUT/${name}_p1.png" 2>/dev/null || echo 0)
-    p2_sz=$(stat -c %s "$OUT/${name}_p2.png" 2>/dev/null || echo 0)
-    log "  p1=$p1_sz p2=$p2_sz"
-    if [[ $p1_sz -gt 5000 ]]; then
-        PASS=$((PASS+1))
-    else
-        FAIL=$((FAIL+1))
+    # 8. Report size as a rough liveness signal
+    local p1_size=$(stat -c %s "$OUT_DIR/${name}_p1.png" 2>/dev/null || echo 0)
+    local p2_size=$(stat -c %s "$OUT_DIR/${name}_p2.png" 2>/dev/null || echo 0)
+    say "  p1=$p1_size p2=$p2_size"
+}
+
+# --------------------------------------------------------------------
+# Main loop
+# --------------------------------------------------------------------
+for tns in "${FILES[@]}"; do
+    if [[ ! -f "$tns" ]]; then
+        say "SKIP missing: $tns"
+        continue
     fi
-
-    INDEX=$((INDEX+1))
+    test_file "$tns"
 done
 
-log "=========="
-log "Done. PASS=$PASS FAIL=$FAIL"
-log "Artifacts: $OUT"
-
-{
-    echo "# Fleet test summary (v3)"
-    echo "- Mode: $MODE"
-    echo "- Files: ${#FILES[@]}"
-    echo "- PASS: $PASS / FAIL: $FAIL"
-    echo "- Output: \`$OUT\`"
-    echo ""
-    echo "## Screenshots"
-    for tns in "${FILES[@]}"; do
-        name=$(basename "$tns" .tns)
-        echo "- $name: browser=\`${name}_browser.png\` p1=\`${name}_p1.png\` p2=\`${name}_p2.png\`"
-    done
-} > "$OUT/SUMMARY.md"
+say "=========="
+say "Done. Output: $OUT_DIR"
+say "Review: ls $OUT_DIR/*_p1.png"
